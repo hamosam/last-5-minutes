@@ -11,8 +11,13 @@ class SoundEngine {
     this.finaleAudio = null;
     this.finaleFadeTimer = null;
     this.finalePlaying = false;
-    this.windowAudio = null;
-    this.windowFadeTimer = null;
+    this.windowBuffers = null;
+    this.windowLoading = null;
+    this.windowMasterGain = null;
+    this.windowActive = false;
+    this.windowTargetVol = 0.34;
+    this.windowTimers = [];
+    this.windowSources = new Set();
   }
 
   ensureContext() {
@@ -33,8 +38,14 @@ class SoundEngine {
     if (this.finaleAudio) {
       this.finaleAudio.muted = muted;
     }
-    if (this.windowAudio) {
-      this.windowAudio.muted = muted;
+    if (this.windowMasterGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      this.windowMasterGain.gain.cancelScheduledValues(now);
+      this.windowMasterGain.gain.setTargetAtTime(
+        muted || !this.windowActive ? 0.0001 : this.windowTargetVol,
+        now,
+        0.2
+      );
     }
   }
 
@@ -467,71 +478,143 @@ class SoundEngine {
     }
   }
 
-  // Softly play outside schoolyard / evening birds ambient in Window scene
-  playWindowAmbient(targetVol = 0.34) {
+  // Load & cache both sunset breeze layers for seamless crossfade mixing
+  async loadWindowBuffers(ctx) {
+    if (this.windowBuffers) return this.windowBuffers;
+    if (!this.windowLoading) {
+      const urls = [
+        './assets/audio/window_breeze_1.mp3',
+        './assets/audio/window_breeze_2.mp3',
+      ];
+      this.windowLoading = Promise.all(
+        urls.map(async (url) => {
+          const res = await fetch(url);
+          const arr = await res.arrayBuffer();
+          return ctx.decodeAudioData(arr);
+        })
+      )
+        .then((buffers) => {
+          this.windowBuffers = buffers;
+          return buffers;
+        })
+        .catch((err) => {
+          console.warn('Failed to load window breeze audio:', err);
+          this.windowLoading = null;
+          return null;
+        });
+    }
+    return this.windowLoading;
+  }
+
+  // Schedules one track with 3-second overlapping crossfades so there is zero gap or click
+  _startSeamlessLayer(ctx, buffer, layerGainVal, initialFade = true) {
+    if (!this.windowActive || !this.windowMasterGain || !buffer) return;
+
+    const padStart = buffer.duration > 4 ? 0.08 : 0;
+    const padEnd = buffer.duration > 4 ? 0.12 : 0;
+    const usableDur = Math.max(1.5, buffer.duration - padStart - padEnd);
+    const fadeDur = Math.min(3.0, usableDur / 3);
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+
+    const gainNode = ctx.createGain();
+    const now = ctx.currentTime;
+
+    if (initialFade) {
+      gainNode.gain.setValueAtTime(0.0001, now);
+      gainNode.gain.linearRampToValueAtTime(layerGainVal, now + fadeDur);
+    } else {
+      gainNode.gain.setValueAtTime(layerGainVal, now);
+    }
+
+    // Smooth fade-out at the end of this cycle
+    const fadeOutStart = now + Math.max(0.1, usableDur - fadeDur);
+    gainNode.gain.setValueAtTime(layerGainVal, fadeOutStart);
+    gainNode.gain.linearRampToValueAtTime(0.0001, now + usableDur);
+
+    src.connect(gainNode);
+    gainNode.connect(this.windowMasterGain);
+
+    this.windowSources.add(src);
+    src.onended = () => {
+      this.windowSources.delete(src);
+      try {
+        src.disconnect();
+        gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+
+    src.start(now, padStart, usableDur);
+
+    // Schedule next overlapping copy right as this cycle begins fading out
+    const nextDelayMs = Math.max(500, (usableDur - fadeDur) * 1000);
+    const timerId = setTimeout(() => {
+      this._startSeamlessLayer(ctx, buffer, layerGainVal, true);
+    }, nextDelayMs);
+    this.windowTimers.push(timerId);
+  }
+
+  // Play layered evening breeze (rustling leaves + deep wind) seamlessly in Window scene
+  async playWindowAmbient(targetVol = 0.38) {
     if (typeof window === 'undefined') return;
-    if (this.windowFadeTimer) {
-      clearInterval(this.windowFadeTimer);
-      this.windowFadeTimer = null;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    this.windowTargetVol = targetVol;
+
+    if (!this.windowMasterGain) {
+      this.windowMasterGain = ctx.createGain();
+      this.windowMasterGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      this.windowMasterGain.connect(ctx.destination);
     }
 
-    if (!this.windowAudio) {
-      this.windowAudio = new Audio('./assets/audio/window_ambient.mp3');
-      this.windowAudio.loop = true;
-      this.windowAudio.preload = 'auto';
-      this.windowAudio.volume = 0.01;
-    }
+    const wasActive = this.windowActive;
+    this.windowActive = true;
 
-    this.windowAudio.muted = this.muted;
-    if (this.windowAudio.paused) {
-      this.windowAudio.play().catch(() => {});
-    }
+    // Smoothly ramp master volume to target
+    const now = ctx.currentTime;
+    this.windowMasterGain.gain.cancelScheduledValues(now);
+    this.windowMasterGain.gain.setTargetAtTime(
+      this.muted ? 0.0001 : targetVol,
+      now,
+      0.45
+    );
 
-    const startVol = this.windowAudio.volume;
-    const totalSteps = 20; // ~1.0s smooth ramp
-    let step = 0;
-    this.windowFadeTimer = setInterval(() => {
-      step += 1;
-      if (!this.windowAudio) {
-        clearInterval(this.windowFadeTimer);
-        return;
-      }
-      this.windowAudio.volume = Math.max(
-        0,
-        Math.min(1, startVol + (targetVol - startVol) * (step / totalSteps))
-      );
-      if (step >= totalSteps) {
-        clearInterval(this.windowFadeTimer);
-        this.windowFadeTimer = null;
-      }
-    }, 50);
+    if (wasActive) return;
+
+    const buffers = await this.loadWindowBuffers(ctx);
+    if (!buffers || !this.windowActive) return;
+
+    // Layer 1: rustling leaves & breeze (0.78), Layer 2: warm deep evening wind (0.58)
+    this._startSeamlessLayer(ctx, buffers[0], 0.78, true);
+    this._startSeamlessLayer(ctx, buffers[1], 0.58, true);
   }
 
   stopWindowAmbient() {
-    if (this.windowFadeTimer) {
-      clearInterval(this.windowFadeTimer);
-      this.windowFadeTimer = null;
+    this.windowActive = false;
+    this.windowTimers.forEach(clearTimeout);
+    this.windowTimers = [];
+
+    if (this.windowMasterGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      this.windowMasterGain.gain.cancelScheduledValues(now);
+      this.windowMasterGain.gain.setTargetAtTime(0.0001, now, 0.22);
     }
 
-    if (this.windowAudio && !this.windowAudio.paused) {
-      const startVol = this.windowAudio.volume;
-      let step = 0;
-      const totalSteps = 12; // ~0.6s fade-out
-      this.windowFadeTimer = setInterval(() => {
-        step += 1;
-        if (!this.windowAudio) {
-          clearInterval(this.windowFadeTimer);
-          return;
+    const sourcesToStop = Array.from(this.windowSources);
+    setTimeout(() => {
+      if (this.windowActive) return;
+      sourcesToStop.forEach((src) => {
+        try {
+          src.stop();
+        } catch {
+          // already ended
         }
-        this.windowAudio.volume = Math.max(0, startVol * (1 - step / totalSteps));
-        if (step >= totalSteps) {
-          this.windowAudio.pause();
-          this.windowAudio.currentTime = 0;
-          clearInterval(this.windowFadeTimer);
-          this.windowFadeTimer = null;
-        }
-      }, 50);
-    }
+      });
+    }, 750);
   }
 }
 
