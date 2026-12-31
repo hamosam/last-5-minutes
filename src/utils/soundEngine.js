@@ -11,6 +11,9 @@ class SoundEngine {
     this.finaleAudio = null;
     this.finaleFadeTimer = null;
     this.finalePlaying = false;
+    this.mainBgmAudio = null;
+    this.mainBgmFadeTimer = null;
+    this.mainBgmTargetVol = 0.3;
     this.windowBuffers = null;
     this.windowLoading = null;
     this.windowMasterGain = null;
@@ -35,6 +38,9 @@ class SoundEngine {
 
   setMuted(muted) {
     this.muted = muted;
+    if (this.mainBgmAudio) {
+      this.mainBgmAudio.muted = muted;
+    }
     if (this.finaleAudio) {
       this.finaleAudio.muted = muted;
     }
@@ -396,10 +402,83 @@ class SoundEngine {
     }
   }
 
+  // Play default main lo-fi BGM at 30% volume with smooth fade-in
+  playMainBgm(targetVol = 0.3) {
+    if (typeof window === 'undefined') return;
+    this.mainBgmTargetVol = targetVol;
+
+    if (this.mainBgmFadeTimer) {
+      clearInterval(this.mainBgmFadeTimer);
+      this.mainBgmFadeTimer = null;
+    }
+
+    if (!this.mainBgmAudio) {
+      this.mainBgmAudio = new Audio('./assets/audio/main_bgm.mp3');
+      this.mainBgmAudio.loop = true;
+      this.mainBgmAudio.preload = 'auto';
+      this.mainBgmAudio.volume = 0.01;
+    }
+
+    this.mainBgmAudio.muted = this.muted;
+    if (this.mainBgmAudio.paused) {
+      this.mainBgmAudio.play().catch(() => {});
+    }
+
+    const startVol = this.mainBgmAudio.volume;
+    const totalSteps = 24; // ~1.2s smooth fade-in
+    let step = 0;
+    this.mainBgmFadeTimer = setInterval(() => {
+      step += 1;
+      if (!this.mainBgmAudio) {
+        clearInterval(this.mainBgmFadeTimer);
+        return;
+      }
+      this.mainBgmAudio.volume = Math.max(
+        0,
+        Math.min(1, startVol + (targetVol - startVol) * (step / totalSteps))
+      );
+      if (step >= totalSteps) {
+        clearInterval(this.mainBgmFadeTimer);
+        this.mainBgmFadeTimer = null;
+      }
+    }, 50);
+  }
+
+  // Smoothly fade out & pause main BGM (used when gazing at sunset window or entering finale)
+  pauseMainBgm() {
+    if (this.mainBgmFadeTimer) {
+      clearInterval(this.mainBgmFadeTimer);
+      this.mainBgmFadeTimer = null;
+    }
+
+    if (this.mainBgmAudio && !this.mainBgmAudio.paused) {
+      const startVol = this.mainBgmAudio.volume;
+      const totalSteps = 16; // ~0.8s smooth fade-out
+      let step = 0;
+      this.mainBgmFadeTimer = setInterval(() => {
+        step += 1;
+        if (!this.mainBgmAudio) {
+          clearInterval(this.mainBgmFadeTimer);
+          return;
+        }
+        this.mainBgmAudio.volume = Math.max(
+          0,
+          startVol * (1 - step / totalSteps)
+        );
+        if (step >= totalSteps) {
+          this.mainBgmAudio.pause();
+          clearInterval(this.mainBgmFadeTimer);
+          this.mainBgmFadeTimer = null;
+        }
+      }, 50);
+    }
+  }
+
   // Smoothly fade in the Finale & Ending Credits piano/strings OST
   playFinaleOst() {
     if (typeof window === 'undefined') return;
     this.finalePlaying = true;
+    this.pauseMainBgm();
 
     // Fade out synthesized ambient pad so it doesn't clash with the OST
     if (this.ambientNodes?.masterGain && this.ctx) {
@@ -424,7 +503,7 @@ class SoundEngine {
     this.finaleAudio.volume = 0.01;
     this.finaleAudio.play().catch(() => {});
 
-    const targetVol = 0.62;
+    const targetVol = 0.35;
     const stepMs = 50;
     const totalSteps = 36; // ~1.8s smooth fade-in
     let step = 0;

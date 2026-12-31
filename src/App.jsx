@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Volume2, VolumeX, Heart, ArrowLeft } from 'lucide-react';
 import { soundEngine } from './utils/soundEngine';
@@ -43,6 +43,17 @@ export default function App() {
 
   const completedCount = Object.values(completed).filter(Boolean).length;
   const recoveryPercent = completedCount * 25;
+
+  // Automatically play main BGM (30%) on classroom/event scenes,
+  // and fade it out completely when gazing at the sunset window or in the finale.
+  useEffect(() => {
+    if (scene === 'title') return;
+    if (scene === 'window' || scene === 'ending') {
+      soundEngine.pauseMainBgm();
+    } else {
+      soundEngine.playMainBgm(0.3);
+    }
+  }, [scene]);
 
   const handleToggleMute = useCallback(() => {
     setMuted((prev) => {
